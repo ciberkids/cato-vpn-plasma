@@ -1,0 +1,273 @@
+#!/usr/bin/python3 -I
+"""cato-vpnctl: helper for the cato-vpn-plasma widget (usable from a terminal too).
+
+  cato-vpnctl status       print JSON: state, unit, office, since, IP, PoP, DNS, traffic, ...
+  cato-vpnctl connect      start cato-client + cato-dem, then `cato-sdp start ...`
+  cato-vpnctl disconnect   `cato-sdp stop`, then stop both services
+  cato-vpnctl office-hint  print JSON: does the current network look like one of your offices?
+                           A heuristic from ~/.config/cato-vpn-plasma/office.conf; Cato itself
+                           decides office mode when it connects.
+
+Notes (tested with Cato client 5.8.1 on Fedora 45 / Plasma 6.8):
+  * The services are local copies in /etc/systemd/system with no [Install]
+    section, so Cato never starts at boot and upgrades cannot re-enable it.
+    polkit (/etc/polkit-1/rules.d/50-cato-vpn-plasma.rules) lets this user
+    start and stop them, one unit per call.
+  * `cato-sdp status` hangs when the daemon is down, so the unit is checked
+    first and every call has a timeout.
+  * In office mode, status says "Connected to CATO VPN via office" and gives
+    no duration, IP or PoP.
+  * Each cato-sdp call appends about 2 KB to ~/.cato/cato-sdp.log, so callers
+    should not poll `status` in a tight loop.
+"""
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CATO = "cato-sdp"
+CLIENT_UNIT = "cato-client.service"
+DEM_UNIT = "cato-dem.service"
+CONNECT_ARGS = ["start", "--use-systemd-resolv", "--reconn", "30"]
+ACTIVE = ("active", "activating", "reloading")
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+DAEMON_ERR = "The Cato daemon is not responding"
+HOME = os.path.expanduser("~")
+
+# Office network signatures for `office-hint` are read from this file (see
+# examples/office.conf.example). Lines:
+#   domain  <dns-search-domain>          DHCP-provided search domain on a real interface.
+#                                        While connected, Cato adds its domains to the
+#                                        *global* resolved config, so only per-link
+#                                        domains count.
+#   gateway <gateway-ip> <gateway-mac>   both must match, so another network that happens
+#                                        to use the same private IP is not mistaken for
+#                                        the office.
+OFFICE_CONF = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                           "cato-vpn-plasma", "office.conf")
+VIRTUAL_IFACES = ("tun", "wg", "lo", "virbr", "docker", "veth", "br-")
+
+
+def load_office_signatures(path=OFFICE_CONF):
+    """Return (domains, gateways), or (None, None) if the file does not exist."""
+    try:
+        lines = open(path).read().splitlines()
+    except OSError:
+        return None, None
+    domains, gateways = set(), set()
+    for line in lines:
+        words = line.split("#", 1)[0].split()
+        if len(words) == 2 and words[0] == "domain":
+            domains.add(words[1].lower())
+        elif len(words) == 3 and words[0] == "gateway":
+            gateways.add((words[1], words[2].lower()))
+    return domains, gateways
+
+
+def run(cmd, timeout):
+    """Return (returncode or None on timeout, output with ANSI stripped, timed_out)."""
+    try:
+        p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout, cwd=HOME)
+        return p.returncode, ANSI.sub("", p.stdout.decode(errors="replace")), False
+    except subprocess.TimeoutExpired as e:
+        return None, ANSI.sub("", (e.stdout or b"").decode(errors="replace")), True
+    except FileNotFoundError:
+        return 127, f"{cmd[0]}: not found", False
+
+
+def last_line(text, default=""):
+    lines = [l.strip() for l in (text or "").splitlines() if l.strip()]
+    return lines[-1][:200] if lines else default
+
+
+def unit_state():
+    _, out, _ = run(["systemctl", "is-active", CLIENT_UNIT], 5)
+    words = out.split()
+    return words[0] if words else "unknown"
+
+
+def parse_duration(text):
+    """'00:05:05' or '1d 02:03:04' -> seconds."""
+    m = re.search(r"(?:(\d+)\s*d\w*,?\s*)?(\d+):(\d{2}):(\d{2})", text or "")
+    if not m:
+        return None
+    return (int(m.group(1) or 0) * 86400 + int(m.group(2)) * 3600
+            + int(m.group(3)) * 60 + int(m.group(4)))
+
+
+def parse_status(out):
+    """Return (state, details) from `cato-sdp status` output (ANSI already stripped)."""
+    d = {}
+    for key, rx in (
+        ("version", r"Cato Client:\s*(\S+)"),
+        ("pop", r'pop name\s*=\s*"?([^"\n]+?)"?\s*$'),
+        ("pop_addr", r"pop address\s*=\s*(\S+)"),
+        ("tunnel_ip", r"tunnel ip\s*=\s*(\S+)"),
+        ("dns1", r"dns1\s*=\s*(\S+)"),
+        ("dns2", r"dns2\s*=\s*(\S+)"),
+        ("dev", r"tun device\s*=\s*(\S+)"),
+        ("duration", r"^\s*duration\s*=\s*(.+?)\s*$"),
+        ("rx", r"bio_rx_bytes\s*=\s*(\d+)"),
+        ("tx", r"bio_tx_bytes\s*=\s*(\d+)"),
+        ("rtt", r"rtt\s*=\s*([\d/]+)"),
+        ("raw_state", r"^\s*state\s*=\s*(\S+)"),
+        ("office", r"connected_via_office\s*=\s*(\S+)"),
+        ("account", r"^Account:\s*(\S+)"),
+        ("user", r"^User:\s*(\S+)"),
+        ("ua", r"UA identity\s*\[(\w+)\](?:,\s*last reported:\s*(.+))?"),
+    ):
+        m = re.search(rx, out, re.M)
+        if m:
+            d[key] = " ".join(g.strip() for g in m.groups() if g)
+    if re.search(r"connect-on-boot is enabled", out, re.I):
+        d["on_boot_policy"] = "yes"
+    low = out.lower()
+    raw = d.get("raw_state", "")
+    if "is disconnected" in low or raw == "STATE_DISCONNECTED":
+        return "disconnected", d
+    if raw == "STATE_AUTHENTICATED":
+        return "connected", d
+    if "via office" in low and "connected" in low:
+        d["office"] = "yes"
+        return "connected", d
+    return "connecting", d
+
+
+def daemon_status(timeout=10):
+    """(state, details, error) from the running daemon."""
+    _, out, timed_out = run([CATO, "status"], timeout)
+    if timed_out or "failed to communicate" in out.lower():
+        return "unknown", {}, DAEMON_ERR
+    state, d = parse_status(out)
+    secs = parse_duration(d.get("duration", ""))
+    if state == "connected" and secs is not None:
+        d["duration_s"] = secs
+        d["since"] = int(time.time()) - secs
+    return state, d, ""
+
+
+def emit(obj):
+    print(json.dumps(obj), flush=True)
+
+
+def cmd_status():
+    u = unit_state()
+    if u not in ACTIVE:
+        emit({"state": "disconnected", "unit": u, "error": ""})
+        return 0
+    state, d, err = daemon_status()
+    d.update({"state": state, "unit": u, "error": err})
+    emit(d)
+    return 0
+
+
+def cmd_connect():
+    run_dir = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/cato-vpnctl-{os.getuid()}"
+    lock = os.open(os.path.join(run_dir, "cato-vpnctl-connect.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        emit({"ok": False, "error": "A connect is already in progress"})
+        return 1
+
+    for unit, fatal in ((CLIENT_UNIT, True), (DEM_UNIT, False)):
+        code, out, _ = run(["systemctl", "--no-ask-password", "start", unit], 30)
+        if code != 0 and fatal:
+            emit({"ok": False, "error": last_line(out, f"Could not start {unit}")})
+            return 1
+
+    # Wait for the freshly started daemon to answer.
+    for _ in range(10):
+        state, d, err = daemon_status(timeout=5)
+        if not err:
+            break
+        time.sleep(1.5)
+    else:
+        emit({"ok": False, "error": "The Cato daemon did not come up"})
+        return 1
+    if state == "connected":                  # e.g. office mode came up by itself
+        emit({"ok": True, "state": state, "error": ""})
+        return 0
+
+    code, out, timed_out = run([CATO] + CONNECT_ARGS, 600)   # browser SSO may take a while
+    # Don't trust start's exit code or its "Ok": ask the daemon.
+    time.sleep(1)
+    state, d, err = daemon_status()
+    ok = state in ("connected", "connecting")
+    error = ""
+    if not ok:
+        error = "Connecting timed out" if timed_out else (err or last_line(out, "Not connected"))
+    emit({"ok": ok, "state": state, "error": error})
+    return 0 if ok else 1
+
+
+def cmd_disconnect():
+    errors = []
+    if unit_state() in ACTIVE:
+        # Clean disconnect first: it restores DNS.
+        code, out, timed_out = run([CATO, "stop"], 20)
+        if timed_out:
+            errors.append("cato-sdp stop timed out")
+    # A connect that is still waiting for browser sign-in would hang once the daemon is gone.
+    run(["pkill", "-U", str(os.getuid()), "-x", "cato-sdp"], 5)
+    for unit in (DEM_UNIT, CLIENT_UNIT):
+        code, out, _ = run(["systemctl", "--no-ask-password", "stop", unit], 30)
+        if code != 0:
+            errors.append(last_line(out, f"Could not stop {unit}"))
+    u = unit_state()
+    ok = u not in ACTIVE
+    emit({"ok": ok, "unit": u, "error": "; ".join(errors) if not ok else ""})
+    return 0 if ok else 1
+
+
+def cmd_office_hint():
+    office_domains, office_gateways = load_office_signatures()
+    if office_domains is None:
+        emit({"configured": False, "office_network": False, "reasons": []})
+        return 0
+    reasons = []
+    _, out, _ = run(["resolvectl", "domain"], 5)
+    for line in out.splitlines():
+        m = re.match(r"\s*Link \d+ \(([^)]+)\):\s*(.*)", line)
+        if not m or m.group(1).startswith(VIRTUAL_IFACES):
+            continue
+        domains = {d.lstrip("~").lower() for d in m.group(2).split()}
+        for d in sorted(domains & office_domains):
+            reasons.append(f"DNS domain {d} on {m.group(1)}")
+    _, out, _ = run(["ip", "-j", "-4", "route", "show", "default"], 5)
+    try:
+        routes = json.loads(out or "[]")
+    except ValueError:
+        routes = []
+    for r in routes:
+        gw, dev = r.get("gateway"), r.get("dev", "")
+        if not gw or dev.startswith(VIRTUAL_IFACES):
+            continue
+        _, nout, _ = run(["ip", "-j", "neigh", "show", gw, "dev", dev], 5)
+        try:
+            macs = {(n.get("lladdr") or "").lower() for n in json.loads(nout or "[]")}
+        except ValueError:
+            macs = set()
+        for ogw, omac in office_gateways:
+            if gw == ogw and omac.lower() in macs:
+                reasons.append(f"office gateway {gw} on {dev}")
+    emit({"configured": True, "office_network": bool(reasons), "reasons": reasons})
+    return 0
+
+
+def main(argv):
+    cmds = {"status": cmd_status, "connect": cmd_connect, "disconnect": cmd_disconnect,
+            "office-hint": cmd_office_hint}
+    if len(argv) != 2 or argv[1] not in cmds:
+        print(__doc__.strip().splitlines()[0], file=sys.stderr)
+        print("usage: cato-vpnctl {status|connect|disconnect|office-hint}", file=sys.stderr)
+        return 2
+    return cmds[argv[1]]()
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

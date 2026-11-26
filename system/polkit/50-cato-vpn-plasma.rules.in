@@ -1,0 +1,13 @@
+// cato-vpn-plasma: let @USER@ start/stop the Cato VPN services from the tray widget
+// without a password, only from an active local session, and only these two units.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "@USER@" && subject.local && subject.active) {
+        var unit = action.lookup("unit");
+        var verb = action.lookup("verb");
+        if ((unit == "cato-client.service" || unit == "cato-dem.service") &&
+            (verb == "start" || verb == "stop" || verb == "restart")) {
+            return polkit.Result.YES;
+        }
+    }
+});

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Cato VPN
+GenericName=VPN status
+Comment=Open the Cato VPN tray widget (details, connect, disconnect)
+Exec=@BINDIR@/cato-vpn-show
+Icon=security-high
+Categories=Network;
+Keywords=vpn;cato;
+Terminal=false
+StartupNotify=false

@@ -1,0 +1,17 @@
+# cato-vpn-plasma office signatures
+# Copy to ~/.config/cato-vpn-plasma/office.conf and adapt.
+# The widget then shows whether the current network looks like an office
+# (where Cato will most likely use office mode). Only a hint: Cato itself
+# decides office mode when it connects. Without this file the "Network"
+# row is hidden.
+#
+# Find your values while connected to the office network:
+#   resolvectl domain                 -> the per-link search domain of your NIC
+#   ip route show default             -> the gateway IP
+#   ip neigh show <gateway-ip>        -> the gateway MAC ("lladdr")
+#
+# domain  <dns-search-domain>
+# gateway <gateway-ip> <gateway-mac>     (both must match)
+
+domain  corp.example.com
+gateway 192.0.2.1 00:00:5e:00:53:01

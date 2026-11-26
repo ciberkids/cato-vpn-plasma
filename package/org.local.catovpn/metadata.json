@@ -1,0 +1,16 @@
+{
+    "KPackageStructure": "Plasma/Applet",
+    "KPlugin": {
+        "Category": "System Information",
+        "Description": "Show, connect and disconnect the Cato Networks VPN",
+        "EnabledByDefault": true,
+        "Icon": "security-high",
+        "Id": "org.local.catovpn",
+        "License": "GPL-2.0-or-later",
+        "Name": "Cato VPN",
+        "Version": "1.0"
+    },
+    "X-Plasma-API-Minimum-Version": "6.0",
+    "X-Plasma-NotificationArea": "true",
+    "X-Plasma-NotificationAreaCategory": "SystemServices"
+}

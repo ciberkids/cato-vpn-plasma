@@ -1,0 +1,23 @@
+#!/bin/sh
+# cato-vpn-show: open (or close) the Cato VPN tray widget's popup, e.g. from the app menu.
+#
+# Plasma registers "activate widget <id>" with kglobalaccel for applets that have a
+# global shortcut. The widget sets one itself (default Meta+Alt+V). The applet id
+# changes when the widget package is upgraded, so it is looked up each time:
+#   1. $XDG_RUNTIME_DIR/cato-vpn-plasma.applet-id, written by the running widget
+#   2. otherwise the Plasma config (plasma-org.kde.plasma.desktop-appletsrc)
+id=""
+idfile="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cato-vpn-plasma.applet-id"
+[ -r "$idfile" ] && id=$(tr -dc '0-9' < "$idfile")
+if [ -z "$id" ]; then
+    cfg="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-org.kde.plasma.desktop-appletsrc"
+    id=$(awk '/^\[Containments\]/{grp=$0} /^plugin=org\.local\.catovpn$/{print grp}' "$cfg" 2>/dev/null \
+         | sed -n 's/.*\[Applets\]\[\([0-9]*\)\]$/\1/p' | tail -1)
+fi
+if [ -z "$id" ]; then
+    notify-send -a "Cato VPN" -i security-low "Cato VPN widget not found" \
+        "Add it to the system tray: right-click the tray arrow → Configure System Tray → Entries → Cato VPN."
+    exit 1
+fi
+exec busctl --user call org.kde.kglobalaccel /component/plasmashell \
+    org.kde.kglobalaccel.Component invokeShortcut s "activate widget $id"
