@@ -4,6 +4,16 @@ A KDE Plasma 6 system-tray widget for the **Cato Networks Linux client** (`cato-
 the CLI-only client that ships without a tray icon. It also makes Cato start **on demand**
 instead of at boot.
 
+<table>
+<tr><th>Connected</th><th>Disconnected</th></tr>
+<tr>
+<td valign="top"><img src="docs/screenshots/connected.png" width="380" alt="Widget popup while connected: tunnel mode, connected since, duration, tunnel IP, PoP, DNS, traffic, latency, service, account, client"></td>
+<td valign="top"><img src="docs/screenshots/disconnected.png" width="376" alt="Widget popup while disconnected: Cato is not running, service stopped"></td>
+</tr>
+</table>
+
+<sub>Account, tunnel IP, PoP and DNS values are blurred in the screenshots.</sub>
+
 - **Left click** opens a popup with the details:
   - connected since, duration
   - tunnel IP and device, PoP and its address
