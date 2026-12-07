@@ -2,8 +2,10 @@
 """cato-vpnctl: helper for the cato-vpn-plasma widget (usable from a terminal too).
 
   cato-vpnctl status       print JSON: state, unit, office, since, IP, PoP, DNS, traffic, ...
+                           and "signin": "pending" while the daemon waits for a browser sign-in
   cato-vpnctl connect      start cato-client + cato-dem, then `cato-sdp start ...`
   cato-vpnctl disconnect   `cato-sdp stop`, then stop both services
+  cato-vpnctl signin       open the sign-in page the daemon is waiting on in the browser
   cato-vpnctl office-hint  print JSON: does the current network look like one of your offices?
                            A heuristic from ~/.config/cato-vpn-plasma/office.conf; Cato itself
                            decides office mode when it connects.
@@ -19,6 +21,18 @@ Notes (tested with Cato client 5.8.1 on Fedora 45 / Plasma 6.8):
     no duration, IP or PoP.
   * Each cato-sdp call appends about 2 KB to ~/.cato/cato-sdp.log, so callers
     should not poll `status` in a tight loop.
+  * Right after the unit starts, the daemon's IPC FIFO does not exist yet and
+    every cato-sdp call fails at once with "Failed to connect to Cato client
+    daemon". That counts as "not responding", so connect waits instead of
+    running `cato-sdp start` too early.
+  * Browser sign-in (SSO): the daemon hands the sign-in URL to the next
+    cato-sdp client that talks to it, once. Only an attached `cato-sdp start`
+    opens the browser; any other client (e.g. `status`) just prints the URL and
+    logs it to ~/.cato/cato-sdp.log. If the daemon starts a sign-in on its own
+    (expired session), a later `cato-sdp start` only says "Authentication is
+    already in progress" and opens nothing. While a sign-in is pending the
+    daemon listens on the URL's 127.0.0.1 redirect port, so a logged URL from
+    the current daemon run whose redirect port is listening is still valid.
 """
 import fcntl
 import json
@@ -27,6 +41,7 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import parse_qs, urlsplit
 
 CATO = "cato-sdp"
 CLIENT_UNIT = "cato-client.service"
@@ -35,7 +50,14 @@ CONNECT_ARGS = ["start", "--use-systemd-resolv", "--reconn", "30"]
 ACTIVE = ("active", "activating", "reloading")
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 DAEMON_ERR = "The Cato daemon is not responding"
+# cato-sdp output that means the daemon is not (yet) answering.
+DAEMON_DOWN = ("failed to communicate", "failed to connect to cato client daemon",
+               "cannot open pipe", "failed to deserialize cmd")
 HOME = os.path.expanduser("~")
+SDP_LOG = os.path.join(HOME, ".cato", "cato-sdp.log")
+SSO_LINE = re.compile(r"please open in your browser link:\s*(https://.+?)\s*$", re.I | re.M)
+LOG_TS = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) ")
+SSO_HOST_SUFFIX = ".catonetworks.com"
 
 # Office network signatures for `office-hint` are read from this file (see
 # examples/office.conf.example). Lines:
@@ -137,20 +159,104 @@ def parse_status(out):
     return "connecting", d
 
 
+def sso_url_ok(url):
+    """(url, redirect port) if `url` is a Cato sign-in page that redirects to this machine."""
+    url = (url or "").strip().replace(" ", "%20")   # cato-sdp prints the error text unencoded
+    try:
+        u = urlsplit(url)
+        redirect = urlsplit(parse_qs(u.query).get("redirect_uri", [""])[0])
+        port = redirect.port
+    except ValueError:
+        return None
+    if (u.scheme != "https" or not (u.hostname or "").endswith(SSO_HOST_SUFFIX)
+            or redirect.scheme != "http" or redirect.hostname != "127.0.0.1" or not port):
+        return None
+    return url, port
+
+
+def logged_sso_url(since, text=None):
+    """The newest sign-in URL cato-sdp logged at or after `since` (epoch seconds), or None."""
+    if text is None:
+        try:
+            with open(SDP_LOG, "rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 512 * 1024))
+                text = f.read().decode(errors="replace")
+        except OSError:
+            return None
+    ts, found = None, None
+    for line in ANSI.sub("", text).splitlines():
+        m = LOG_TS.match(line)
+        if m:
+            try:
+                ts = time.mktime(time.strptime(m.group(1), "%Y-%m-%d %H:%M:%S"))
+            except (ValueError, OverflowError):
+                pass
+        m = SSO_LINE.search(line)
+        if m and ts is not None and ts >= since - 2:   # the log has 1 s resolution
+            found = m.group(1)
+    return found
+
+
+def unit_started_at():
+    _, out, _ = run(["systemctl", "show", "-p", "ActiveEnterTimestamp", "--timestamp=unix",
+                     CLIENT_UNIT], 5)
+    m = re.search(r"=@(\d+)", out)
+    return int(m.group(1)) if m else None
+
+
+def redirect_listening(port):
+    _, out, _ = run(["ss", "-Hltn", "src", f"127.0.0.1:{port}"], 5)
+    return bool(out.strip())
+
+
+def pending_signin(status_out=""):
+    """The sign-in URL the daemon is waiting on, or None."""
+    started = unit_started_at()
+    if started is None:
+        return None
+    candidates = [m.group(1) for m in SSO_LINE.finditer(status_out or "")][-1:]
+    logged = logged_sso_url(started)
+    if logged:
+        candidates.append(logged)
+    for c in candidates:
+        ok = sso_url_ok(c)
+        if ok and redirect_listening(ok[1]):
+            return ok[0]
+    return None
+
+
+def open_in_browser(url):
+    try:
+        subprocess.Popen(["xdg-open", url], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, cwd=HOME, start_new_session=True)
+        return True
+    except OSError:
+        return False
+
+
 def daemon_status(timeout=10):
-    """(state, details, error) from the running daemon."""
+    """(state, details, error) from the running daemon. details["sso_url"] is set while a
+    browser sign-in is pending; callers must not print it."""
     _, out, timed_out = run([CATO, "status"], timeout)
-    if timed_out or "failed to communicate" in out.lower():
+    low = out.lower()
+    if timed_out or any(marker in low for marker in DAEMON_DOWN):
         return "unknown", {}, DAEMON_ERR
     state, d = parse_status(out)
     secs = parse_duration(d.get("duration", ""))
     if state == "connected" and secs is not None:
         d["duration_s"] = secs
         d["since"] = int(time.time()) - secs
+    if state == "connecting":
+        url = pending_signin(out)
+        if url:
+            d["sso_url"] = url
+            d["signin"] = "pending"
     return state, d, ""
 
 
 def emit(obj):
+    obj = {k: v for k, v in obj.items() if k != "sso_url"}
     print(json.dumps(obj), flush=True)
 
 
@@ -162,6 +268,25 @@ def cmd_status():
     state, d, err = daemon_status()
     d.update({"state": state, "unit": u, "error": err})
     emit(d)
+    return 0
+
+
+def cmd_signin():
+    if unit_state() not in ACTIVE:
+        emit({"ok": False, "error": "Cato is not running"})
+        return 1
+    state, d, err = daemon_status()
+    if err:
+        emit({"ok": False, "error": err})
+        return 1
+    url = d.get("sso_url")
+    if not url:
+        emit({"ok": False, "state": state, "error": "No sign-in is waiting"})
+        return 1
+    if not open_in_browser(url):
+        emit({"ok": False, "state": state, "error": "Could not open the browser (xdg-open)"})
+        return 1
+    emit({"ok": True, "state": state, "signin": "opened", "error": ""})
     return 0
 
 
@@ -180,7 +305,8 @@ def cmd_connect():
             emit({"ok": False, "error": last_line(out, f"Could not start {unit}")})
             return 1
 
-    # Wait for the freshly started daemon to answer.
+    # Wait for the freshly started daemon to answer (its IPC FIFO appears a moment after
+    # the unit is active; until then every cato-sdp call fails at once).
     for _ in range(10):
         state, d, err = daemon_status(timeout=5)
         if not err:
@@ -192,17 +318,42 @@ def cmd_connect():
     if state == "connected":                  # e.g. office mode came up by itself
         emit({"ok": True, "state": state, "error": ""})
         return 0
+    if d.get("sso_url"):
+        # The daemon already started a sign-in by itself (expired session); `cato-sdp start`
+        # would only say "already in progress" and open nothing.
+        return emit_signin(state, d["sso_url"])
 
+    t0 = time.monotonic()
     code, out, timed_out = run([CATO] + CONNECT_ARGS, 600)   # browser SSO may take a while
-    # Don't trust start's exit code or its "Ok": ask the daemon.
+    # start normally blocks until the sign-in is done. If it gave up quickly ("already in
+    # progress", or the daemon was busy), the sign-in URL may only reach the next client:
+    # give it a few seconds to show up.
+    quick = not timed_out and (time.monotonic() - t0 < 30 or "already in progress" in out.lower())
     time.sleep(1)
     state, d, err = daemon_status()
+    tries = 7 if quick else 0
+    while tries and state == "connecting" and not d.get("sso_url"):
+        time.sleep(2.5)
+        tries -= 1
+        state, d, err = daemon_status()
+    if state == "connecting" and d.get("sso_url") and quick:
+        return emit_signin(state, d["sso_url"])
+    # Don't trust start's exit code or its "Ok": ask the daemon.
     ok = state in ("connected", "connecting")
     error = ""
     if not ok:
         error = "Connecting timed out" if timed_out else (err or last_line(out, "Not connected"))
-    emit({"ok": ok, "state": state, "error": error})
+    emit({"ok": ok, "state": state, "signin": d.get("signin", ""), "error": error})
     return 0 if ok else 1
+
+
+def emit_signin(state, url):
+    if open_in_browser(url):
+        emit({"ok": True, "state": state, "signin": "opened", "error": ""})
+    else:
+        emit({"ok": True, "state": state, "signin": "pending",
+              "error": "Sign-in needed, but the browser could not be opened"})
+    return 0
 
 
 def cmd_disconnect():
@@ -261,10 +412,10 @@ def cmd_office_hint():
 
 def main(argv):
     cmds = {"status": cmd_status, "connect": cmd_connect, "disconnect": cmd_disconnect,
-            "office-hint": cmd_office_hint}
+            "signin": cmd_signin, "office-hint": cmd_office_hint}
     if len(argv) != 2 or argv[1] not in cmds:
         print(__doc__.strip().splitlines()[0], file=sys.stderr)
-        print("usage: cato-vpnctl {status|connect|disconnect|office-hint}", file=sys.stderr)
+        print("usage: cato-vpnctl {status|connect|disconnect|signin|office-hint}", file=sys.stderr)
         return 2
     return cmds[argv[1]]()
 

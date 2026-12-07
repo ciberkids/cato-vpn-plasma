@@ -10,7 +10,10 @@ instead of at boot.
   - DNS servers, traffic, latency
   - account, user-identity reporting, client version
   - an optional office-network hint
-- **Right click** shows Connect / Disconnect / Cancel connecting / Refresh status / Disconnect and hide.
+- **Right click** shows Connect / Disconnect / Cancel connecting / Open sign-in page / Refresh status /
+  Disconnect and hide.
+- **Sign-in prompts**: when the session expires and Cato waits for a browser sign-in, the popup
+  and the menu offer **Open sign-in page**, and a notification with a **Sign in** button appears.
 - **Notifications** for connected, disconnected and *dropped* (sleep, network change).
 - An **app-menu entry** "Cato VPN" and the hotkey **Meta+Alt+V** open the popup. They also bring
   the widget back if you hid it.
@@ -23,7 +26,7 @@ Tested with Cato client 5.8.1 on Fedora 45 (Plasma 6.8, Wayland).
 | Piece | Role |
 |---|---|
 | `package/org.local.catovpn/` | The Plasma widget (QML). |
-| `bin/cato-vpnctl` | Helper used by the widget, also handy in a terminal: `status` (JSON), `connect`, `disconnect`, `office-hint`. |
+| `bin/cato-vpnctl` | Helper used by the widget, also handy in a terminal: `status` (JSON), `connect`, `disconnect`, `signin`, `office-hint`. |
 | `bin/cato-vpn-show` | Opens the widget popup through kglobalaccel. The app-menu entry runs it. |
 | `install.sh --system` | Writes copies of Cato's `cato-client` / `cato-dem` units **without `[Install]`**, plus a polkit rule that lets *your* user start and stop just those two units without a password. |
 
@@ -44,6 +47,16 @@ Some details of the client the widget works around:
   shell probe every 3 s (unit state, tun devices and routes, default route). It runs
   `cato-vpnctl status` only when something changes, every 10 s while the daemon runs but is not
   connected, every 5 s while the popup is open, and otherwise every 90 s.
+- **Right after the unit starts, every `cato-sdp` call fails at once** ("Failed to connect to Cato
+  client daemon": the daemon's IPC FIFO is not there yet). Connect waits until the daemon answers
+  before it runs `cato-sdp start`.
+- **Only an attached `cato-sdp start` opens the browser for sign-in.** The daemon hands the
+  sign-in URL to the next client that talks to it, once; `status` only prints and logs it. If the
+  daemon begins a sign-in by itself (expired session), a later `cato-sdp start` just says
+  "Authentication is already in progress" and opens nothing. `cato-vpnctl` therefore treats a
+  sign-in as pending when the newest URL in `~/.cato/cato-sdp.log` belongs to the current daemon
+  run and the daemon listens on its `127.0.0.1` redirect port. It opens that URL itself (only
+  `https://*.catonetworks.com` pages that redirect to `127.0.0.1`).
 - **In office mode the client reports only "Connected to CATO VPN via office".** There is no
   tunnel, IP, PoP or duration, so the popup shows "first seen" instead.
 
@@ -88,6 +101,9 @@ git pull && ./install.sh --restart-plasma   # upgrade; new QML loads only after 
 
 ## Troubleshooting
 
+- **The widget stays on "Connecting…" and nothing opens in the browser.** The sign-in session
+  expired and the daemon is waiting for a browser sign-in. Use **Open sign-in page** (popup or
+  right-click), or run `cato-vpnctl signin`.
 - **The tunnel comes up and drops right away, and the log says "Failed to DNS" / "Failed to read
   /etc/systemd/resolved.conf".** Your distro ships only `/usr/lib/systemd/resolved.conf`.
   `install.sh --system` copies it to `/etc`, which is what `--use-systemd-resolv` needs.

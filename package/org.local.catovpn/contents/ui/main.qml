@@ -2,10 +2,10 @@
  * Cato VPN: a system-tray widget for the Cato Networks Linux client (cato-sdp 5.x).
  *
  *   Left click   popup with the connection details
- *   Right click  Connect / Disconnect / Cancel / Refresh / Disconnect and hide
+ *   Right click  Connect / Disconnect / Cancel / Open sign-in page / Refresh / Disconnect and hide
  *
  * The work is done by ~/.local/bin/cato-vpnctl (status JSON, connect,
- * disconnect, office-hint). Cato runs on demand: connect starts the cato-client and
+ * disconnect, signin, office-hint). Cato runs on demand: connect starts the cato-client and
  * cato-dem services, disconnect stops them.
  *
  * Polling is cheap: every 3 s a shell probe reads the unit state and the tun
@@ -14,6 +14,10 @@
  *   - every 5 s while connecting or while the popup is open
  *   - every 90 s otherwise
  * Each cato-sdp call adds about 2 KB to ~/.cato/cato-sdp.log.
+ *
+ * Sign-in: when the daemon waits for a browser sign-in (status "signin": "pending",
+ * e.g. an expired session), the popup and the menu offer "Open sign-in page", and a
+ * notification with a "Sign in" button appears once per pending sign-in.
  */
 import QtQuick
 import QtQuick.Layouts
@@ -58,9 +62,19 @@ PlasmoidItem {
     property bool officeRunning: false
     property real officeCheckedAt: 0
     property string netFp: ""
+    property bool signinNotified: false      // one notification per pending sign-in
     onOfficeHintChanged: console.warn("catovpn: office network hint " + officeHint + " " + JSON.stringify(officeReasons))
 
     readonly property bool unitActive: ["active", "activating", "reloading"].indexOf(unitState) >= 0
+    readonly property bool signinPending: vpnState === "connecting" && info.signin === "pending"
+    onSigninPendingChanged: {
+        console.warn("catovpn: sign-in pending " + signinPending);
+        if (!signinPending) { signinNotified = false; return; }
+        if (op === "" && !signinNotified) {
+            signinNotified = true;
+            notifySignin();
+        }
+    }
     readonly property var rows: buildRows(nowMs)
 
     Plasmoid.icon: ({ connected: "security-high", connecting: "security-medium",
@@ -115,6 +129,8 @@ PlasmoidItem {
                                          : "Tunnel mode — all traffic goes through Cato";
         if (op === "connect")
             return "Finish the sign-in in your browser if it asks";
+        if (signinPending)
+            return "Sign-in needed — finish it in your browser";
         if (vpnState === "disconnected")
             return unitActive ? "Cato service running, VPN down" : "Cato is not running";
         return "";
@@ -186,6 +202,16 @@ PlasmoidItem {
 
     function notify(title, body, icon) {
         exec.run("notify-send -a 'Cato VPN' -i " + shq(icon) + " " + shq(title) + " " + shq(body || ""), null);
+    }
+
+    function notifySignin() {
+        // -A waits for the user; the chosen action name is printed on stdout.
+        exec.run("notify-send -a 'Cato VPN' -i security-medium -A signin='Sign in' "
+                 + shq("Cato VPN: sign-in needed") + " "
+                 + shq("Your Cato session expired. Sign in again in the browser to connect."),
+                 function (out) {
+                     if (out.trim() === "signin" && root.signinPending) root.openSignin();
+                 });
     }
 
     // ------------------------------------------------------------- state
@@ -321,6 +347,17 @@ PlasmoidItem {
             let r = {};
             try { r = JSON.parse(out); } catch (e) {}
             if (r.error) errorText = r.error;
+            if (r.signin === "opened") signinNotified = true;   // the browser is already open
+            lastStatusAt = 0;
+            poll(true);
+        });
+    }
+
+    function openSignin() {
+        exec.run(ctl + " signin", function (out) {
+            let r = {};
+            try { r = JSON.parse(out); } catch (e) {}
+            errorText = r.ok ? "" : (r.error || "Could not open the sign-in page");
             lastStatusAt = 0;
             poll(true);
         });
@@ -360,6 +397,12 @@ PlasmoidItem {
             icon.name: "process-stop"
             visible: root.op === "connect"
             onTriggered: root.disconnectVpn(false)
+        },
+        PlasmaCore.Action {
+            text: "Open sign-in page"
+            icon.name: "internet-web-browser"
+            visible: root.op === "" && root.signinPending
+            onTriggered: root.openSignin()
         },
         PlasmaCore.Action {
             isSeparator: true
@@ -478,6 +521,15 @@ PlasmoidItem {
                         Layout.fillWidth: true
                     }
                 }
+            }
+
+            PlasmaComponents3.Button {
+                text: "Open sign-in page"
+                icon.name: "internet-web-browser"
+                visible: root.op === "" && root.signinPending
+                onClicked: root.openSignin()
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: Kirigami.Units.smallSpacing
             }
 
             PlasmaComponents3.Label {
