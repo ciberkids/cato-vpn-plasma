@@ -18,6 +18,10 @@
  * Sign-in: when the daemon waits for a browser sign-in (status "signin": "pending",
  * e.g. an expired session), the popup and the menu offer "Open sign-in page", and a
  * notification with a "Sign in" button appears once per pending sign-in.
+ *
+ * Unofficial, not affiliated with Cato Networks. The widget alone (e.g. from the KDE
+ * Store) is not enough: without the helper or the Cato client it shows "Setup needed"
+ * and links to the install steps at https://github.com/ciberkids/cato-vpn-plasma.
  */
 import QtQuick
 import QtQuick.Layouts
@@ -35,8 +39,15 @@ PlasmoidItem {
     readonly property string ctl: "\"$HOME/.local/bin/cato-vpnctl\""
     readonly property string probeCmd: "systemctl is-active cato-client.service 2>/dev/null; "
         + "ls /sys/class/net | grep '^tun' | tr '\\n' ' '; echo; grep -c '^tun' /proc/net/route; "
-        + "ip -4 route show default | sort | tr '\\n' ';'"
+        + "ip -4 route show default | sort | tr '\\n' ';'; echo; "
+        // lines 4-5: is the setup complete? (lines 0-3 are read by position, so these come last)
+        + "[ -x \"$HOME/.local/bin/cato-vpnctl\" ] && echo helper-ok || echo helper-missing; "
+        + "command -v cato-sdp >/dev/null 2>&1 && echo client-ok || echo client-missing"
     readonly property string daemonErr: "The Cato daemon is not responding"
+    readonly property string installUrl: "https://github.com/ciberkids/cato-vpn-plasma#install"
+
+    property string setup: ""                // "" | helper | client: what is missing
+    onSetupChanged: console.warn("catovpn: setup " + (setup || "complete"))
 
     property string vpnState: "unknown"      // connected | connecting | disconnected | unknown
     property var info: ({})
@@ -84,6 +95,8 @@ PlasmoidItem {
 
     toolTipMainText: "Cato VPN — " + stateLabel()
     toolTipSubText: {
+        if (setup !== "")
+            return setupText() + " · Left click: how to finish the setup";
         if (vpnState === "connected") {
             if (info.office === "yes")
                 return "Office mode";
@@ -116,7 +129,13 @@ PlasmoidItem {
     }
 
     // ------------------------------------------------------------- helpers
+    function setupText() {
+        return ({ helper: "The cato-vpnctl helper is not installed",
+                  client: "The Cato Networks Linux client (cato-sdp) is not installed" })[setup] || "";
+    }
+
     function stateLabel() {
+        if (setup !== "") return "Setup needed";
         if (op === "disconnect") return "Disconnecting…";
         if (op === "connect") return "Connecting…";
         return ({ connected: "Connected", connecting: "Connecting…",
@@ -124,6 +143,8 @@ PlasmoidItem {
     }
 
     function subtitle() {
+        if (setup !== "")
+            return setupText() + ". The widget needs it to read the status and to connect.";
         if (vpnState === "connected")
             return info.office === "yes" ? "Office mode — the office's Cato site carries the traffic, no tunnel"
                                          : "Tunnel mode — all traffic goes through Cato";
@@ -270,6 +291,10 @@ PlasmoidItem {
             const unitChanged = prevUnit !== unitState;
             const fp = (lines[1] || "").trim() + "|" + (lines[2] || "").trim();
             const nfp = (lines[3] || "").trim();
+            // Without the helper every ctl call fails silently: show "Setup needed" instead.
+            setup = (lines[4] || "").trim() === "helper-missing" ? "helper"
+                  : (lines[5] || "").trim() === "client-missing" ? "client" : "";
+            if (setup !== "") { fingerprint = fp; return; }
             if (nfp !== netFp || Date.now() - officeCheckedAt > 60000) {
                 netFp = nfp;
                 checkOffice();
@@ -383,8 +408,14 @@ PlasmoidItem {
         PlasmaCore.Action {
             text: "Connect"
             icon.name: "security-high"
-            visible: root.op === "" && (root.vpnState === "disconnected" || root.vpnState === "unknown")
+            visible: root.op === "" && root.setup === "" && (root.vpnState === "disconnected" || root.vpnState === "unknown")
             onTriggered: root.connectVpn()
+        },
+        PlasmaCore.Action {
+            text: "Open install instructions"
+            icon.name: "help-contents"
+            visible: root.setup !== ""
+            onTriggered: Qt.openUrlExternally(root.installUrl)
         },
         PlasmaCore.Action {
             text: "Disconnect"
@@ -533,6 +564,15 @@ PlasmoidItem {
                         Layout.fillWidth: true
                     }
                 }
+            }
+
+            PlasmaComponents3.Button {
+                text: "Open install instructions"
+                icon.name: "help-contents"
+                visible: root.setup !== ""
+                onClicked: Qt.openUrlExternally(root.installUrl)
+                Layout.alignment: Qt.AlignHCenter
+                Layout.topMargin: Kirigami.Units.smallSpacing
             }
 
             PlasmaComponents3.Button {

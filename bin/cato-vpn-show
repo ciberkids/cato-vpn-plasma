@@ -11,7 +11,7 @@ idfile="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/cato-vpn-plasma.applet-id"
 [ -r "$idfile" ] && id=$(tr -dc '0-9' < "$idfile")
 if [ -z "$id" ]; then
     cfg="${XDG_CONFIG_HOME:-$HOME/.config}/plasma-org.kde.plasma.desktop-appletsrc"
-    id=$(awk '/^\[Containments\]/{grp=$0} /^plugin=org\.local\.catovpn$/{print grp}' "$cfg" 2>/dev/null \
+    id=$(awk '/^\[Containments\]/{grp=$0} $0 == "plugin=io.github.ciberkids.catovpn" {print grp}' "$cfg" 2>/dev/null \
          | sed -n 's/.*\[Applets\]\[\([0-9]*\)\]$/\1/p' | tail -1)
 fi
 if [ -z "$id" ]; then

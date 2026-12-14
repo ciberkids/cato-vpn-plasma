@@ -8,7 +8,8 @@
 #                             start at boot: sudo systemctl enable cato-client cato-dem
 set -eu
 
-PLUGIN=org.local.catovpn
+PLUGIN=io.github.ciberkids.catovpn
+LEGACY=org.local.catovpn            # the widget id before 1.3
 BINDIR=${BINDIR:-$HOME/.local/bin}
 APPDIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 say() { printf '==> %s\n' "$*"; }
@@ -23,9 +24,11 @@ if [ "${1:-}" = "--system" ]; then
     exit 0
 fi
 
-rm -f "$BINDIR/cato-vpnctl" "$BINDIR/cato-vpn-show" "$APPDIR/$PLUGIN.desktop"
+rm -f "$BINDIR/cato-vpnctl" "$BINDIR/cato-vpn-show" "$APPDIR/$PLUGIN.desktop" "$APPDIR/$LEGACY.desktop"
 say "removed helpers and app-menu entry"
-if command -v kpackagetool6 >/dev/null 2>&1 && kpackagetool6 -t Plasma/Applet -s "$PLUGIN" >/dev/null 2>&1; then
-    kpackagetool6 -t Plasma/Applet -r "$PLUGIN" >/dev/null && say "removed the Plasma widget"
-fi
+for p in "$PLUGIN" "$LEGACY"; do
+    if command -v kpackagetool6 >/dev/null 2>&1 && kpackagetool6 -t Plasma/Applet -s "$p" >/dev/null 2>&1; then
+        kpackagetool6 -t Plasma/Applet -r "$p" >/dev/null && say "removed the Plasma widget $p"
+    fi
+done
 command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true

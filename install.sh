@@ -13,7 +13,8 @@
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
-PLUGIN=org.local.catovpn
+PLUGIN=io.github.ciberkids.catovpn
+LEGACY=org.local.catovpn            # the widget id before 1.3; install.sh migrates from it
 BINDIR=${BINDIR:-$HOME/.local/bin}
 APPDIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications
 CONFDIR=${XDG_CONFIG_HOME:-$HOME/.config}/cato-vpn-plasma
@@ -81,10 +82,20 @@ install_system() {
 }
 
 # ----------------------------------------------------------------- user part
-applet_id_from_config() {
-    awk '/^\[Containments\]/{grp=$0} /^plugin=org\.local\.catovpn$/{print grp}' \
+applet_id_from_config() {    # $1 = plugin id (default: $PLUGIN)
+    awk -v want="plugin=${1:-$PLUGIN}" '/^\[Containments\]/{grp=$0} $0 == want {print grp}' \
         "${XDG_CONFIG_HOME:-$HOME/.config}/plasma-org.kde.plasma.desktop-appletsrc" 2>/dev/null |
         sed -n 's/.*\[Applets\]\[\([0-9]*\)\]$/\1/p' | tail -1
+}
+
+wait_for_new_applet() {     # $1 = applet id before the change; prints the id Plasma uses now
+    new=$(applet_id_from_config)
+    i=0
+    while [ $i -lt 20 ] && { [ -z "$new" ] || [ "$new" = "$1" ]; }; do
+        sleep 0.5; i=$((i + 1))
+        new=$(applet_id_from_config)
+    done
+    echo "$new"
 }
 
 stale_shortcut_cleanup() {
@@ -108,11 +119,17 @@ stale_shortcut_cleanup() {
 }
 
 add_to_tray() {
+    # Enable the widget in every system tray (extraItems + knownItems), like Configure System
+    # Tray → Entries, and swap the legacy id for the new one in all four lists, so a widget
+    # set to "Always shown" or "Hidden" keeps that choice. Through plasmashell, because it
+    # overwrites hand edits of its config.
     script='var n=0; var ps=panels(); for (var i=0;i<ps.length;i++){ var ws=ps[i].widgets("org.kde.plasma.systemtray");
       for (var j=0;j<ws.length;j++){ var w=ws[j]; w.currentConfigGroup=["General"];
-        var keys=["extraItems","knownItems"]; for (var k=0;k<keys.length;k++){ var v=w.readConfig(keys[k],[]);
-          if (typeof v==="string") v=v?v.split(","):[]; if (v.indexOf("'$PLUGIN'")<0){ v.push("'$PLUGIN'"); n++; }
-          w.writeConfig(keys[k],v); } w.reloadConfig(); } } print(n);'
+        var keys=["extraItems","knownItems","shownItems","hiddenItems"]; for (var k=0;k<keys.length;k++){ var v=w.readConfig(keys[k],[]);
+          if (typeof v==="string") v=v?v.split(","):[]; var out=[];
+          for (var x=0;x<v.length;x++){ var e=(v[x]==="'$LEGACY'")?"'$PLUGIN'":v[x]; if (out.indexOf(e)<0) out.push(e); }
+          if (k<2 && out.indexOf("'$PLUGIN'")<0) out.push("'$PLUGIN'");
+          if (out.join(",")!==v.join(",")){ w.writeConfig(keys[k],out); n++; } } w.reloadConfig(); } } print(n);'
     added=$(busctl --user call org.kde.plasmashell /PlasmaShell org.kde.PlasmaShell evaluateScript s "$script" 2>/dev/null |
             sed -E 's/^s "?([0-9]*)"?$/\1/') || added=""
     case "$added" in
@@ -133,6 +150,10 @@ install_user() {
     say "installed cato-vpnctl and cato-vpn-show to $BINDIR"
     sed "s|@BINDIR@|$BINDIR|g" "$here/share/applications/$PLUGIN.desktop.in" > "$APPDIR/$PLUGIN.desktop"
     say "installed app-menu entry $APPDIR/$PLUGIN.desktop"
+    if [ -e "$APPDIR/$LEGACY.desktop" ]; then
+        rm -f "$APPDIR/$LEGACY.desktop"
+        say "removed the old app-menu entry $APPDIR/$LEGACY.desktop"
+    fi
     command -v kbuildsycoca6 >/dev/null 2>&1 && kbuildsycoca6 >/dev/null 2>&1 || true
     if [ ! -e "$CONFDIR/office.conf" ]; then
         say "optional: copy examples/office.conf.example to $CONFDIR/office.conf for the office hint"
@@ -163,6 +184,16 @@ install_user() {
         say "installed the Plasma widget $PLUGIN"
     fi
     add_to_tray
+    if kpackagetool6 -t Plasma/Applet -s "$LEGACY" >/dev/null 2>&1; then
+        # Upgrade from a version before 1.3: add_to_tray has swapped the id in the tray,
+        # so the old widget can go. Its "activate widget <id>" shortcut entry would keep
+        # holding Meta+Alt+V, so drop it once the new widget has its applet id.
+        legacy_id=$(applet_id_from_config "$LEGACY")
+        kpackagetool6 -t Plasma/Applet -r "$LEGACY" >/dev/null && say "removed the old widget $LEGACY"
+        new_id=$(wait_for_new_applet "$legacy_id")
+        [ -n "$new_id" ] && stale_shortcut_cleanup "$new_id"
+        restart_needed=1
+    fi
 }
 
 restart_needed=0
