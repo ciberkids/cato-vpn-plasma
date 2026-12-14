@@ -428,12 +428,24 @@ PlasmoidItem {
         connectedSources: []
         property var callbacks: ({})
         property int seq: 0
+        readonly property int slots: 32
 
+        // Source names come from a fixed ring of slots, never a fresh name per call.
+        // DataSource.data is a QQmlPropertyMap: it never drops a key, and every new key
+        // rebuilds its meta-object over all the old ones. A unique name per poll grew
+        // plasmashell to a pegged core and 1.8 GB in 3.5 days. A slot comes round again
+        // only after `slots` more calls, long after the engine has removed the finished
+        // source, and a slot still in flight is skipped.
         function run(cmd, cb) {
-            seq += 1;
-            const src = cmd + " #catovpn" + seq;           // unique source name per call
-            callbacks[src] = cb;
-            connectSource(src);
+            for (let i = 0; i < slots; ++i) {
+                seq = (seq + 1) % slots;
+                const src = cmd + " #catovpn" + seq;
+                if (src in callbacks) continue;
+                callbacks[src] = cb || null;
+                connectSource(src);
+                return;
+            }
+            console.warn("catovpn: all " + slots + " slots busy for: " + cmd);
         }
 
         onNewData: (sourceName, data) => {
